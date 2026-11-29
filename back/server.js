@@ -55,3 +55,36 @@ function luhn(numero) {
   }
   return suma % 10 === 0;
 }
+
+app.post("/api/pedidos", async (req, res) => {
+  const { items, tarjeta } = req.body;
+  const errores = [];
+  if (!Array.isArray(items) || items.length === 0) errores.push("El carrito está vacío.");
+  const numero = (tarjeta?.numero || "").replace(/\s/g, "");
+  if (!/^\d{13,19}$/.test(numero) || !luhn(numero)) errores.push("El número de tarjeta no es válido.");
+  if (!/^(0[1-9]|1[0-2])\/\d{2}$/.test(tarjeta?.vence || "")) errores.push("La fecha debe tener formato MM/AA.");
+  if (!/^\d{3,4}$/.test(tarjeta?.cvv || "")) errores.push("El CVV no es válido.");
+  if (errores.length) return res.status(400).json({ errores });
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    let total = 0;
+    for (const it of items) {
+      const { rows } = await client.query("SELECT precio, stock FROM productos WHERE id = $1 FOR UPDATE", [it.id]);
+      if (!rows[0] || rows[0].stock < it.cantidad) throw new Error(`No hay stock suficiente del producto ${it.id}.`);
+      total += Number(rows[0].precio) * it.cantidad;
+      await client.query("UPDATE productos SET stock = stock - $1 WHERE id = $2", [it.cantidad, it.id]);
+    }
+    const { rows } = await client.query("INSERT INTO pedidos (total, estado) VALUES ($1, 'pagado') RETURNING *", [total]);
+    await client.query("COMMIT");
+    res.status(201).json(rows[0]);
+  } catch (e) {
+    await client.query("ROLLBACK");
+    res.status(409).json({ errores: [e.message] });
+  } finally {
+    client.release();
+  }
+});
+
+app.listen(process.env.PORT || 3001, () => console.log("API de Petco Shop lista"));
